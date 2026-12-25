@@ -112,6 +112,37 @@ static id buttonMenu(id button){
 }
 // Only consider a detached menu for cancellation. Never select an action
 // from a menu that cannot be attributed directly to the target row.
+static BOOL isQueueMenu(id root){
+ if(![attr(root,@"AXRole") isEqual:@"AXMenu"])return NO;
+ for(id entry in children(root)){
+   NSString *title=attr(entry,@"AXTitle");
+   if([title isEqual:@"从队列中移除"]||[title isEqual:@"Remove from Playing Next"]||
+      [title isEqual:@"Remove from Queue"])return YES;
+ }
+ return NO;
+}
+// A menu opened from a row that is not laid out hangs off the application, yet
+// is missing from its children. It can only be reached through its own window.
+static id detachedMenu(id app){
+ pid_t pid=0;
+ if(AXUIElementGetPid(AX(app),&pid)!=kAXErrorSuccess)return nil;
+ for(NSDictionary *w in CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly,kCGNullWindowID))){
+   CGRect box;
+   if([w[(id)kCGWindowOwnerPID] intValue]!=pid||[w[(id)kCGWindowLayer] intValue]!=CGWindowLevelForKey(kCGPopUpMenuWindowLevelKey)||
+      !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(id)kCGWindowBounds],&box))continue;
+   for(int k=1;k<5;k++){
+     AXUIElementRef hit=NULL;
+     prepare(app,0.4);
+     if(AXUIElementCopyElementAtPosition(AX(app),CGRectGetMidX(box),box.origin.y+box.size.height*k/5,&hit)!=kAXErrorSuccess||!hit)continue;
+     id e=CFBridgingRelease(hit);
+     for(int depth=0;e&&depth<3;depth++){
+       if(isQueueMenu(e))return e;
+       e=attr(e,@"AXParent");
+     }
+   }
+ }
+ return nil;
+}
 static id queueMenu(id app){
  id focused=attr(app,@"AXFocusedUIElement");
  if([attr(focused,@"AXRole") isEqual:@"AXMenuItem"])focused=attr(focused,@"AXParent");
@@ -119,14 +150,9 @@ static id queueMenu(id app){
  if(focused)[roots addObject:focused];
  [roots addObjectsFromArray:children(app)];
  for(id root in roots){
-   if(![attr(root,@"AXRole") isEqual:@"AXMenu"])continue;
-   for(id entry in children(root)){
-     NSString *title=attr(entry,@"AXTitle");
-     if([title isEqual:@"从队列中移除"]||[title isEqual:@"Remove from Playing Next"]||
-        [title isEqual:@"Remove from Queue"])return root;
-   }
+   if(isQueueMenu(root))return root;
  }
- return nil;
+ return detachedMenu(app);
 }
 static void closeMenu(id app,id button,id known){
  double saved=stopAt;
@@ -188,7 +214,48 @@ static NSDictionary *insertNext(id app,id button){
    if(!confirmed)closeMenu(app,button,menu);
  }
 }
-static NSDictionary *change(id app,NSArray *rows,NSDictionary *request){
+static CGRect frameOf(id e){
+ CGRect box=CGRectNull;
+ id value=attr(e,@"AXFrame");
+ if(!value||CFGetTypeID((__bridge CFTypeRef)value)!=AXValueGetTypeID()||
+    !AXValueGetValue((__bridge AXValueRef)value,kAXValueCGRectType,&box))return CGRectNull;
+ return box;
+}
+// Rows outside the visible part of the list have no laid out button. Pressing
+// one opens a menu that cannot be attributed to it, so bring the row in first.
+static BOOL reveal(id table,id row){
+ id view=attr(table,@"AXParent"),cell=children(row).firstObject;
+ if(!view||!cell)return NO;
+ prepare(cell,0.4);
+ AXUIElementSetAttributeValue(AX(cell),CFSTR("AXScrollToVisible"),kCFBooleanTrue);
+ for(int k=0;k<12;k++){
+   CGRect button=frameOf(parts(row).lastObject);
+   if(!CGRectIsEmpty(button)&&CGRectContainsRect(frameOf(row),button)&&CGRectContainsRect(frameOf(view),button))return YES;
+   usleep(50000);
+ }
+ return NO;
+}
+static void scrollBack(id bar,id value){
+ if(!bar||!value)return;
+ double saved=stopAt;
+ stopAt=uptime()+0.5;
+ @try{
+   if(![attr(bar,@"AXValue") isEqual:value]){
+     prepare(bar,0.25);
+     AXUIElementSetAttributeValue(AX(bar),kAXValueAttribute,(__bridge CFTypeRef)value);
+   }
+ }@catch(NSException *ignored){}
+ @finally{stopAt=saved;}
+}
+// Opening the menu raises Music's window over the player without activating it.
+// Folia is still the active app, so only its window has to come back on top.
+static void comeBack(void){
+ dispatch_async(dispatch_get_main_queue(),^{
+   NSWindow *window=NSApp.keyWindow?:NSApp.mainWindow;
+   if(NSApp.active&&window.visible)[window orderFrontRegardless];
+ });
+}
+static NSDictionary *change(id app,id table,NSArray *rows,NSDictionary *request){
  NSInteger index=[request[@"index"] integerValue];
  if(index<0||index>=rows.count)return ERR(@"changed");
  id row=rows[index];
@@ -215,7 +282,19 @@ static NSDictionary *change(id app,NSArray *rows,NSDictionary *request){
    }
    return ERR(@"unavailableAction");
  }
- return insertNext(app,v.lastObject);
+ BOOL front=NSRunningApplication.currentApplication.active,pressed=NO;
+ id bar=attr(attr(table,@"AXParent"),@"AXVerticalScrollBar"),position=attr(bar,@"AXValue");
+ @try{
+   if(!reveal(table,row))return ERR(@"offscreen");
+   // Scrolling lays the row out again. Take its new button and recheck the song.
+   v=parts(row);
+   if(!matches(v,request))return ERR(@"changed");
+   pressed=YES;
+   return insertNext(app,v.lastObject);
+ }@finally{
+   if(front&&pressed)comeBack();
+   scrollBack(bar,position);
+ }
 }
 // Remember the last successful table only. AX row order detects moves while
 // live text checks catch in-place edits (including the source and album).
@@ -345,7 +424,7 @@ static NSDictionary *readApp(id app,NSDictionary *request){
     return [rows isEqualToArray:attr(table,@"AXRows")]?@{@"ok":@YES}:ERR(@"changed");
    }
    lastStamp=nil;
-   return change(app,rows,request);
+   return change(app,table,rows,request);
  }
  NSMutableArray *items=[NSMutableArray array], *labels=[NSMutableArray array];
  NSString *source=@"",*section=@"";

@@ -7,7 +7,9 @@ static int actions,cancels,attempts,reads,expiredCalls;
 static id exposed,focused,app,ready;
 static AXError itemStatus,buttonStatus;
 static BOOL stall;
-static int slowReads;
+static int slowReads,scrolls;
+static BOOL laidOut;
+static id floating,scrolled;
 static AXError limitAX(AXUIElementRef e,float seconds){
  assert(seconds>0&&seconds<=0.401);
  ready=(__bridge id)e;
@@ -38,6 +40,7 @@ static AXError act(AXUIElementRef e,CFStringRef cmd){
  if([object[@"AXRole"] isEqual:@"AXMenuItem"]){attempts++;return itemStatus;}
  if(exposed)object[@"AXChildren"]=@[exposed];
  if(object[@"focusAfterPress"])focused=object[@"focusAfterPress"];
+ if(object[@"floatAfterPress"])floating=object[@"floatAfterPress"];
  return buttonStatus;
 }
 static AXError listActions(AXUIElementRef e,CFArrayRef *out){
@@ -45,7 +48,27 @@ static AXError listActions(AXUIElementRef e,CFArrayRef *out){
  *out=(__bridge_retained CFArrayRef)@[@"AXRemove"];
  return kAXErrorSuccess;
 }
+static AXError setValue(AXUIElementRef e,CFStringRef name,CFTypeRef value){
+ id object=verify(e);
+ if(CFEqual(name,CFSTR("AXScrollToVisible"))){scrolls++;if(laidOut)[object[@"button"] setObject:object[@"visible"] forKey:@"AXFrame"];}
+ else scrolled=(__bridge id)value;
+ return kAXErrorSuccess;
+}
+static AXError owner(AXUIElementRef e,pid_t *pid){*pid=42;return kAXErrorSuccess;}
+static CFArrayRef windows(CGWindowListOption option,CGWindowID relative){
+ NSDictionary *box=CFBridgingRelease(CGRectCreateDictionaryRepresentation(CGRectMake(10,10,100,100)));
+ return CFBridgingRetain(floating?@[@{(id)kCGWindowOwnerPID:@42,(id)kCGWindowLayer:@101,(id)kCGWindowBounds:box}]:@[]);
+}
+static AXError hitTest(AXUIElementRef e,float x,float y,AXUIElementRef *out){
+ verify(e);assert(x==60&&y>10&&y<110);
+ if(!floating)return kAXErrorNoValue;
+ *out=(__bridge_retained AXUIElementRef)floating;return kAXErrorSuccess;
+}
 #define QUEUE_FIXTURE 1
+#define AXUIElementSetAttributeValue setValue
+#define AXUIElementGetPid owner
+#define CGWindowListCopyWindowInfo windows
+#define AXUIElementCopyElementAtPosition hitTest
 #define AXUIElementSetMessagingTimeout limitAX
 #define AXUIElementCopyAttributeValue attribute
 #define AXUIElementPerformAction act
@@ -63,7 +86,18 @@ static NSDictionary *menu(NSArray *titles){
  for(NSString *title in titles)[entries addObject:@{@"AXRole":@"AXMenuItem",@"AXTitle":title,@"AXEnabled":@YES}];
  return @{@"AXRole":@"AXMenu",@"AXChildren":entries};
 }
+static id box(CGFloat y,CGFloat height){
+ CGRect r=CGRectMake(0,y,100,height);
+ return CFBridgingRelease(AXValueCreate(kAXValueCGRectType,&r));
+}
+// One queue row at y 500 below a 100 point tall view, moving to y 40 on scroll.
+static NSDictionary *hiddenRow(NSMutableDictionary *btn){
+ btn[@"AXIdentifier"]=@"actionButton";btn[@"AXFrame"]=box(900,30);
+ NSDictionary *cell=@{@"AXChildren":@[@{@"AXValue":@"Song"},@{@"AXValue":@"By"},btn],@"button":btn,@"visible":box(45,30)};
+ return @{@"AXChildren":@[cell],@"AXFrame":box(40,48)};
+}
 static void resetFixture(void){
+ scrolls=0;laidOut=YES;floating=scrolled=nil;
  actions=cancels=attempts=reads=slowReads=0;
  stall=NO;buttonStatus=itemStatus=kAXErrorSuccess;exposed=focused=nil;
  stopAt=uptime()+4;
@@ -101,7 +135,7 @@ int main(void){
    assert(!item((@[@{},@{@"AXIdentifier":@"actionButton"}]),1));
    NSDictionary *req=@{@"op":@"dedupe",@"index":@1,@"head":@0,@"title":@"Song",@"by":@"By"};
    NSArray *invalid=@[row(@"action"),row(@"actionButton")];
-   assert([change(app,invalid,req)[@"error"] isEqual:@"changed"]&&actions==1);
+   assert([change(app,nil,invalid,req)[@"error"] isEqual:@"changed"]&&actions==1);
    resetFixture();
    exposed=menu(@[@"Play Next",@"插播"]);
    itemStatus=kAXErrorCannotComplete;
@@ -135,6 +169,31 @@ int main(void){
    exposed=menu(@[@"插播"]);
    assert([insertNext(app,button())[@"ok"] boolValue]);
    assert(attempts==1&&!cancels);
+   // A row outside the visible list is laid out before its button is pressed.
+   NSDictionary *top=@{@"op":@"top",@"index":@0,@"title":@"Song",@"by":@"By"};
+   NSDictionary *list=@{@"AXParent":@{@"AXFrame":box(0,100),@"AXVerticalScrollBar":@{@"AXValue":@0.5}}};
+   resetFixture();
+   exposed=menu(@[@"插播"]);
+   assert([change(app,list,@[hiddenRow(button())],top)[@"ok"] boolValue]);
+   assert(scrolls==1&&actions==2&&attempts==1&&!cancels&&!scrolled);
+   // Never press a button that did not come into view.
+   resetFixture();
+   laidOut=NO;exposed=menu(@[@"插播"]);
+   assert([change(app,list,@[hiddenRow(button())],top)[@"error"] isEqual:@"offscreen"]);
+   assert(scrolls==1&&!actions);
+   resetFixture();
+   scrollBack(@{@"AXValue":@0.7},@0.5);
+   assert([scrolled isEqual:@0.5]);
+   // A menu reachable only on screen is closed, and never selected from.
+   resetFixture();
+   btn=button();
+   btn[@"floatAfterPress"]=menu(@[@"从队列中移除",@"插播"]);
+   assert([insertNext(app,btn)[@"error"] isEqual:@"menuTimeout"]);
+   assert(!attempts&&cancels==1);
+   resetFixture();
+   floating=menu(@[@"从队列中移除"]);
+   assert([insertNext(app,button())[@"error"] isEqual:@"menu"]);
+   assert(!actions&&!cancels);
    resetFixture();
    assert([boundedRead(@{@"budgetMs":@5},uptime()-1)[@"error"] isEqual:@"timeout"]);
    assert(!actions&&!reads);
