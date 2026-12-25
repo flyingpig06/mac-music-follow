@@ -1,0 +1,35 @@
+{
+  "folium": 2,
+  "id": "mac-music-follow",
+  "name": "Mac 音乐跟随",
+  "version": "1.0.0",
+  "author": "flyingpig06",
+  "description": "在 Folia 跟随 macOS「音乐」，显示封面与进度、搜索本机资料库、控制待播清单。可选通过内置 Apple Music 音源匹配歌词。仅适用于 Apple 芯片 Mac。",
+  "folia": ">=0.8.2",
+  "main": "index.cjs",
+  "client": "client.mjs",
+  "contexts": [
+    "main"
+  ],
+  "permissions": [
+    "playback.control"
+  ],
+  "sources": [
+    {
+      "id": "music",
+      "name": {
+        "zh-CN": "Mac 音乐",
+        "en": "Music on Mac"
+      },
+      "requires": [
+        "songs@1",
+        "search@1",
+        "playback.external@1",
+        "lyrics@1"
+      ]
+    }
+  ],
+  "preview": "preview.png",
+  "repository": "https://github.com/flyingpig06/mac-music-follow",
+  "bugs": "https://github.com/flyingpig06/mac-music-follow/issues"
+}
