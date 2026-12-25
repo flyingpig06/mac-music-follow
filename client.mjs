@@ -12,7 +12,7 @@ const issues={
     hidden:'待播清单已收起。',manualOpen:'请在「音乐」中展开待播清单，再点核对。',
     changed:'顺序已变化，请重新核对。',busy:'「音乐」正在更新，请稍后核对。',ambiguous:'存在重复曲目，请在「音乐」中操作。',
     timeout:'读取超时，请稍后核对。',skipTimeout:'未执行切歌，请核对当前顺序。',menuTimeout:'未等到菜单，请稍后重试。',
-    menu:'无法读取操作菜单。',unavailableAction:'「音乐」暂不支持该操作。',
+    menu:'无法读取操作菜单。',offscreen:'无法定位这首歌，请在「音乐」中把它滚动到可见位置后重试。',unavailableAction:'「音乐」暂不支持该操作。',
     unconfirmed:'操作结果未知，请核对后再操作。',unresponsive:'「音乐」未响应，请核对后再操作。'
 }
 export default function activate(folium){
