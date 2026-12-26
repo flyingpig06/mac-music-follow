@@ -22,7 +22,7 @@ export default function activate(folium){
     const notify=()=>updates.forEach(render=>render())
     const error=e=>folium.ui.toast(e.message||String(e),{type:'error'})
     let disposed=false,following=false,epoch=0,current=null,bound=null,cover='',message=''
-    let nextAttempt=0,syncing=null,handoff=null,queue=null,queuePid=null,queueTime=0,busy=false,writing=false,issue='',locked=false
+    let beat=null,nextAttempt=0,syncing=null,handoff=null,queue=null,queuePid=null,queueTime=0,busy=false,writing=false,issue='',locked=false
     let restore=false,restoring=false,lyrics=false,ax=false,settingsChanges=0,notice='',point=false
     let mirror=false,mirrored=[],offered=null,mirroring=false,mirroredView=null,applied=null,moving=false,refs=new Map(),flight=null
     const settings=Promise.all(['lyrics','queue','restore','mirror'].map(k=>folium.storage.get(k))).then(([l,q,r,m])=>{
@@ -193,7 +193,31 @@ export default function activate(folium){
         if(!ax||busy||locked||!current||!following||Date.now()-queueTime<5000)return
         if(queuePid!==current.pid||updates.size)void read(queue&&queuePid!==current.pid?'advance':'probe')
     }
+    // The host draws lyrics from the position it is told, taken as that of this very
+    // moment. Reading Music takes a while, so run on from the last reading instead:
+    // a late one would hold the lyrics still and then make them jump.
+    function sample(row){
+        const at=Number.isFinite(row.at)?row.at:Date.now(),raw=row.positionMs||0,playing=row.state==='playing'
+        const last=beat?.pid===row.pid&&beat.playing&&playing?beat:null,elapsed=last?at-last.at:0
+        if(elapsed<0)return
+        // Music says it is playing while it still waits for the network.
+        const stuck=!!last&&(elapsed>200?Math.abs(raw-last.raw)<elapsed/4:last.stuck)
+        let ms=raw
+        if(last&&!stuck&&!last.stuck){
+            // Even out the few milliseconds by which readings differ. More is a real move.
+            const expected=last.ms+elapsed,off=raw-expected
+            if(Math.abs(off)<150)ms=expected+off/4
+        }
+        beat={pid:row.pid,at,raw,ms,playing,stuck}
+    }
+    function position(){
+        const ms=beat.ms+(beat.playing&&!beat.stuck?Math.min(2500,Math.max(0,Date.now()-beat.at)):0)
+        return current.durationMs?Math.min(ms,current.durationMs):ms
+    }
+    // One reading a second keeps the position exact and notices a change made in Music.
+    const due=()=>!current||beat?.pid!==current.pid||Date.now()-beat.at>900
     function accept(row){
+        sample(row)
         if(row.pid!==current?.pid){queueTime=0;cover='';issue=locked?issue:''}
         current=row;message='';notify();checkQueue()
     }
@@ -292,17 +316,10 @@ export default function activate(folium){
         },
         pause:()=>control('pause'),resume:()=>control('resume'),seek:seconds=>control('seek',seconds),
         async getStatus(song){
-            let s=current
-            if(following&&!point&&!handoff&&pidOf(song)===current?.pid){
-                try{
-                    const row=await rpc('status')
-                    if(row.pid===pidOf(song))s=row
-                    else void sync()
-                }catch{ /* retain the last position until recovery */ }
-            }
-            const same=following&&s?.pid===pidOf(song)
-            return {mediaId:same?song.id:'',positionMs:same?s.positionMs||0:0,durationMs:song.durationMs||0,
-                isPlaying:same&&s.state==='playing',ended:false}
+            const same=following&&!!current&&pidOf(song)===current.pid
+            if(same&&!point&&!handoff&&due())void sync()
+            return {mediaId:same?song.id:'',positionMs:same?position():0,durationMs:song.durationMs||0,
+                isPlaying:same&&current.state==='playing',ended:false}
         },
         isStatusForSong:(song,status)=>status.mediaId===song.id
     }
@@ -335,7 +352,7 @@ export default function activate(folium){
         restoring=true
         await start()
     },3000)
-    const timer=setInterval(()=>{if(following){void sync();void mirrorQueue()}},1500)
+    const timer=setInterval(()=>{if(following){if(due()||pidOf(bound)!==current.pid)void sync();void mirrorQueue()}},1500)
     folium.onDispose(()=>{disposed=true;updates.clear();clearTimeout(restoreTimer);clearInterval(timer);stop()})
 
     function mount(container){

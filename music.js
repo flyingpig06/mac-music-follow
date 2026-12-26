@@ -3,6 +3,11 @@
 // eslint-disable-next-line no-unused-vars -- Invoked by osascript as the JXA entry point.
 function run(argv) {
     const m=Application('com.apple.Music'), a=JSON.parse(argv[0])
+    // A position is only exact together with the moment it was read.
+    function position(){
+        const before=Date.now(),seconds=m.playerPosition()
+        return {positionMs:Math.max(0,Math.round(seconds*1000)),at:Math.round((before+Date.now())/2)}
+    }
     function status(knownPid){
         if(!m.running())return {state:'closed'}
         const state=m.playerState()
@@ -10,11 +15,11 @@ function run(argv) {
         try{
             const t=m.currentTrack,pid=t.persistentID()
             if(pid&&pid===knownPid){
-                const positionMs=Math.max(0,Math.round(m.playerPosition()*1000))
-                return t.persistentID()===pid?{state,pid,positionMs}:{state:'changing'}
+                const now=position()
+                return t.persistentID()===pid?{state,pid,...now}:{state:'changing'}
             }
             const data={state,pid,title:t.name(),artist:t.artist()||'',album:t.album()||'',
-                durationMs:Math.round((t.duration()||0)*1000),positionMs:Math.max(0,Math.round(m.playerPosition()*1000))}
+                durationMs:Math.round((t.duration()||0)*1000),...position()}
             return pid && t.persistentID()===pid ? data : {state:'changing'}
         }catch{return {state:'changing'}}
     }
