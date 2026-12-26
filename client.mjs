@@ -13,6 +13,7 @@ const issues={
     changed:'顺序已变化，请重新核对。',busy:'「音乐」正在更新，请稍后核对。',ambiguous:'存在重复曲目，请在「音乐」中操作。',
     timeout:'读取超时，请稍后核对。',skipTimeout:'未执行切歌，请核对当前顺序。',menuTimeout:'未等到菜单，请稍后重试。',
     menu:'无法读取操作菜单。',offscreen:'无法定位这首歌，请在「音乐」中把它滚动到可见位置后重试。',unavailableAction:'「音乐」暂不支持该操作。',
+    notSwitched:'「音乐」没有切换，请稍后再试。',
     unconfirmed:'操作结果未知，请核对后再操作。',unresponsive:'「音乐」未响应，请核对后再操作。'
 }
 export default function activate(folium){
@@ -23,8 +24,9 @@ export default function activate(folium){
     let disposed=false,following=false,epoch=0,current=null,bound=null,cover='',message=''
     let nextAttempt=0,syncing=null,handoff=null,queue=null,queuePid=null,queueTime=0,busy=false,writing=false,issue='',locked=false
     let restore=false,restoring=false,lyrics=false,ax=false,settingsChanges=0,notice='',point=false
-    const settings=Promise.all(['lyrics','queue','restore'].map(k=>folium.storage.get(k))).then(([l,q,r])=>{
-        if(!disposed&&!settingsChanges){lyrics=l===true;ax=q===true;restore=r===true;notify()}
+    let mirror=false,mirrored=[],offered=null,mirroring=false,mirroredView=null,applied=null,moving=false,refs=new Map(),flight=null
+    const settings=Promise.all(['lyrics','queue','restore','mirror'].map(k=>folium.storage.get(k))).then(([l,q,r,m])=>{
+        if(!disposed&&!settingsChanges){lyrics=l===true;ax=q===true;restore=r===true;mirror=ax&&m===true;notify()}
     }).catch(()=>{})
     async function getLyrics(song){
         await settings
@@ -65,9 +67,15 @@ export default function activate(folium){
     }
     function stop(){
         nextAttempt=0;restoring=false;following=false;epoch++;bound=null;current=null;cover='';message='';point=false
-        queue=queuePid=null;issue='';locked=false;notify()
+        queue=queuePid=null;issue='';locked=false;mirrored=[];mirroredView=applied=null;notify()
     }
-    async function read(action='probe',offset,manual=false){
+    function read(...args){
+        const job=readNow(...args)
+        // Remember only a call that really started, for a click that has to wait for it.
+        if(busy&&!flight)flight=job.finally(()=>{flight=null})
+        return job
+    }
+    async function readNow(action='probe',offset,manual=false){
         if(busy||!ax||!following||!current||disposed||locked&&!manual)return
         const pid=current.pid,token=epoch,prior=queue,write=['top','play'].includes(action)
         if(write&&(!prior||queuePid!==pid||issue))return
@@ -89,7 +97,97 @@ export default function activate(folium){
             else queueTime=Date.now()
         }catch{
             if(token===epoch){issue=write?'unconfirmed':'unavailable';locked||=write;queueTime=Date.now()}
-        }finally{busy=writing=false;notify()}
+        }finally{busy=writing=false;notify();void mirrorQueue()}
+    }
+    // Optional: show Up Next as Folia's own play queue. Music stays in charge,
+    // so an edit made to that queue in Folia is replaced at the next check.
+    async function mirrorQueue(){
+        const view=queue,token=epoch
+        const live=()=>mirror&&ax&&following&&!disposed&&token===epoch&&queue===view&&!!current&&queuePid===current.pid
+        if(mirroring||moving||handoff||point||issue||!live()||pidOf(bound)!==current.pid)return
+        mirroring=true
+        try{
+            if(mirroredView?.view!==view||mirroredView.pid!==current.pid){
+                const pid=current.pid
+                const tracks=await rpc('rows',{items:view.items})
+                if(!live()||pid!==current.pid)return
+                const seen=new Map()
+                const entry=(id,item,step,row)=>({id,item:{...item,id},step,row})
+                const list=view.items.map((row,i)=>{
+                    const t=tracks[i]
+                    if(t)return entry('follow-'+t.pid,rowSong(t,'follow'),i,row)
+                    // Not in the library: a stable stand-in for this title and its turn.
+                    const name=row.title+'\n'+row.by,turn=(seen.get(name)||0)+1
+                    seen.set(name,turn)
+                    const [artist,...album]=row.by.split(' — ')
+                    return entry('next-'+turn+'-'+encodeURIComponent(name).slice(0,400),{title:row.title,
+                        artists:[{id:'',name:artist||'未知艺人'}],album:{id:'',name:album.join(' — ')},durationMs:0},i,row)
+                })
+                const head=[entry('follow-'+pid,rowSong(current,'follow',cover),'current')]
+                // Folia's previous button needs a row to step back to. Without one it
+                // would wrap around to the last song when the queue repeats.
+                const before=view.previous&&view.previous!==current.title?view.previous:'回到上一首'
+                head.unshift(entry('previous-'+encodeURIComponent(before).slice(0,400),{title:before,
+                    artists:[{id:'',name:'上一首'}],album:{id:'',name:''},durationMs:0},'previous'))
+                mirroredView={view,pid};mirrored=[...head,...list]
+            }
+            const list=mirrored,host=folium.playback.getQueue({offset:0,limit:500})
+            const ids=host.items.map(x=>x.song.source===handle.id?x.song.id:'')
+            if(ids.length===list.length&&list.every((x,i)=>x.id===ids[i])){applied=list;return}
+            // Folia's own "play next" moved one row behind the current song. Ask Music
+            // for the same. Any other edit is replaced by the order Music really has.
+            const slot=list.findIndex(x=>x.step===0),from=list.findIndex((x,i)=>i>slot&&x.id===ids[slot])
+            if(applied===list&&slot>0&&from>0&&ids.length===list.length&&
+                list.filter((_,i)=>i!==from).every((x,i)=>x.id===ids[i<slot?i:i+1])){
+                applied=null;moving=true
+                Promise.resolve(flight).then(async()=>{
+                    if(!live())return
+                    await read('top',list[from].step)
+                    if(following&&issue)error(Error(issues[issue]||'插播没有完成，请稍后再试。'))
+                }).finally(()=>{moving=false;void mirrorQueue()})
+                return
+            }
+            const missing=[...new Map(list.filter(x=>!refs.has(x.id)).map(x=>[x.id,x.item])).values()]
+            if(missing.length){
+                offered=missing
+                let cursor
+                do{
+                    const page=await folium.omni.searchSongs('up-next',{providerId:handle.id,limit:50,...(cursor?{cursor}:{})})
+                    if(!live())return
+                    for(const song of page.items)if(song.source===handle.id&&song.ref)refs.set(song.id,song)
+                    cursor=page.nextCursor
+                }while(cursor)
+            }
+            const songs=list.map(x=>refs.get(x.id))
+            if(songs.some(x=>!x)||!live()||handoff||mirrored!==list)return
+            const result=await folium.playback.replaceQueue(songs,{expectedVersion:folium.playback.getQueue({offset:0,limit:1}).version})
+            // Every other refusal clears up by itself and is retried on a later tick.
+            if(result.reason==='stale-ref')refs.clear()
+            if(result.status==='replaced')applied=list
+        }catch(e){console.warn('[MacMusic] queue mirror',e?.message||e)}
+        finally{mirroring=false;offered=null}
+    }
+    // A song picked from the mirrored queue, or Folia's own previous and next.
+    // Music makes the change. Folia then follows it like any other.
+    async function pick(entry){
+        const token=epoch,view=mirroredView?.view
+        const live=()=>token===epoch&&following&&!disposed&&!!current
+        const fail=code=>{throw Error(issues[code]||'暂时无法切换，请稍后再试。')}
+        // Neighbours need no list. Right after a change it is still being read.
+        const now=mirrored.findIndex(x=>x.id==='follow-'+current?.pid),at=mirrored.indexOf(entry)
+        if(at===now)return current?.state==='paused'?control('resume'):undefined
+        if(entry.step==='previous'||now>=0&&at===now-1)return control('previous')
+        if(now>=0&&at===now+1)return control('next')
+        if(writing)return
+        if(flight)await flight
+        if(live()&&queuePid!==current.pid)await read('advance')
+        if(!live())return
+        if(issue)fail(issue)
+        // The list may have moved on since the click. Find the same song in it.
+        const offset=queue===view?entry.step:queue?.items.findIndex(x=>x.title===entry.row?.title&&x.by===entry.row.by)
+        if(!Number.isInteger(offset)||offset<0)throw Error('这首歌已不在「音乐」的待播清单里。')
+        await read('play',offset)
+        if(live()&&issue)fail(issue)
     }
     function checkQueue(){
         if(!ax||busy||locked||!current||!following||Date.now()-queueTime<5000)return
@@ -148,7 +246,16 @@ export default function activate(folium){
         })()
         syncing=job
         try{await job}finally{if(syncing===job)syncing=null}
+        void mirrorQueue()
     }
+    folium.events.on('playback.beforePlay',event=>{
+        const song=event.song
+        if(!mirror||!following||disposed||handoff||point||song?.source!==handle.id)return
+        const entry=mirrored.find(x=>x.id===song.id)
+        if(!entry)return
+        event.cancel()
+        pick(entry).catch(error)
+    })
     async function start(){
         if(!following){epoch++;following=true;message='正在连接「音乐」…';notify()}
         await sync()
@@ -166,7 +273,8 @@ export default function activate(folium){
         async play(song,seconds){
             const pid=pidOf(song)
             if(!pid||disposed)throw Error('无效曲目')
-            if(song.id.startsWith('follow-')){
+            // Left in Folia's queue after following ended: an ordinary library song.
+            if(song.id.startsWith('follow-')&&(following||handoff)){
                 const s=await rpc('status',{force:true})
                 if(disposed||s.pid!==pid||!following||handoff!==song.id)throw Error('请从「音乐跟随」页重新跟随。')
                 bound=song;cover=song.coverUrl||cover;accept(s)
@@ -206,6 +314,10 @@ export default function activate(folium){
                     const item=await getSong('follow-'+current.pid)
                     return {items:item?[item]:[],hasMore:false}
                 }
+                if(query==='up-next'&&offered){
+                    const end=offset+limit
+                    return {items:offered.slice(offset,end),hasMore:end<offered.length,nextOffset:end}
+                }
                 const page=await rpc('search',{query,limit,offset})
                 return {...page,items:page.items.map(s=>rowSong(s))}
             }},
@@ -223,7 +335,7 @@ export default function activate(folium){
         restoring=true
         await start()
     },3000)
-    const timer=setInterval(()=>{if(following)void sync()},1500)
+    const timer=setInterval(()=>{if(following){void sync();void mirrorQueue()}},1500)
     folium.onDispose(()=>{disposed=true;updates.clear();clearTimeout(restoreTimer);clearInterval(timer);stop()})
 
     function mount(container){
@@ -298,9 +410,16 @@ export default function activate(folium){
         const note=dom(root,'div','',dim)
         const axBox=option('同步待播清单（需要辅助功能权限）',value=>{
             ax=value
-            if(!ax){queue=null;queuePid=null;issue='';queueTime=0}
+            if(!ax){queue=null;queuePid=null;issue='';queueTime=0;if(mirror){mirror=false;folium.storage.set('mirror',false).catch(error)}}
             else void read('read',undefined,true)
             folium.storage.set('queue',value).catch(error)
+        })
+        const mirrorBox=option('在 Folia 的播放列表里显示待播清单',value=>{
+            mirror=value
+            if(value&&!ax){ax=true;folium.storage.set('queue',true).catch(error)}
+            notice=value?'跟随时会替换 Folia 的播放列表，以「音乐」的顺序为准。':'已停止同步 Folia 的播放列表。'
+            folium.storage.set('mirror',value).catch(error)
+            if(value){if(queue&&!issue)void mirrorQueue();else void read('read',undefined,true)}
         })
         const section=dom(root,'div','','margin-top:14px')
         const head=dom(section,'div','',flex+'flex-wrap:wrap')
@@ -326,7 +445,7 @@ export default function activate(folium){
             prev.title=valid&&queue?.previous?'上一首 · '+queue.previous:'上一首'
             hint.textContent=valid&&queue?.items.length?next.title:''
             for(const b of [prev,toggle,next])b.disabled=writing||!bound||pidOf(bound)!==current?.pid
-            restoreBox.checked=restore;lyricBox.checked=lyrics;axBox.checked=ax;note.textContent=notice
+            restoreBox.checked=restore;lyricBox.checked=lyrics;axBox.checked=ax;mirrorBox.checked=mirror;note.textContent=notice
             section.hidden=!ax
             expand.hidden=issue!=='hidden';verify.disabled=expand.disabled=busy||!current
             count.textContent='待播清单'+(queue?' · '+queue.items.length:'')

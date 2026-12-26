@@ -56,6 +56,7 @@ function run(argv) {
             if(a.seconds>0)m.playerPosition=Math.min(s.durationMs/1000,a.seconds)
             return s
         }
+        if(a.op==='wait')return waitForTrack(null,a.pid)
         const s=status()
         if(!s.pid||s.pid!==a.pid)return {stale:true}
         switch(a.op){
@@ -65,7 +66,10 @@ function run(argv) {
             case 'next':
                 if(a.deadlineMs!=null&&Date.now()>=a.deadlineMs)return {error:'skipTimeout'}
                 m.nextTrack();return waitForTrack(null,a.pid)
-            case 'previous':m.previousTrack();return waitForTrack(null,a.pid)
+            case 'previous':
+                // A few seconds in, Music only restarts the song. Go back at once.
+                if(s.positionMs>1000)m.playerPosition=0
+                m.previousTrack();return waitForTrack(null,a.pid)
             default:throw Error('Unknown operation')
         }
         return status()

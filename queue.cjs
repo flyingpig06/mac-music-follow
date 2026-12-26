@@ -85,6 +85,18 @@ module.exports=function createQueue(current,next,native=s=>require('./musicqueue
             return {error:'unconfirmed',...(verified?.items?{verified}:{})}
         }
         const command=(name,row)=>call({op:name,count:snapshot.count,index:row.index,title:row.title,by:row.by})
+        if(op==='play'&&offset>0){
+            if(!valid(pid)||expired())return changed
+            const jumped=await command('jump',target)
+            if(jumped.ok){
+                // The key is sent. A slow cloud track may block Music for a while,
+                // so leave the outcome to regular polling and never send it twice.
+                const song=await next(pid,Date.now()+Math.max(0,deadline-performance.now()),true).catch(()=>null)
+                return song?.pid===pid?{error:'notSwitched'}:{switching:true}
+            }
+            // Nothing was sent. Only a list that cannot take focus falls back to the menu.
+            if(jumped.error!=='unfocused')return jumped.error?jumped:changed
+        }
         if(offset>0){
             if(same(target,original.items[0])||offset===original.items.length-1&&offset>=99)return {error:'ambiguous'}
             if(!valid(pid)||expired())return changed

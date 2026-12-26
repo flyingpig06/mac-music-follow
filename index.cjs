@@ -4,7 +4,7 @@ const path=require('node:path')
 // must never keep the command chain pending. Only terminate our own osascript.
 function budget(op){
     if(op==='status')return 1600
-    if(['play','playlist','next','previous'].includes(op))return 7500
+    if(['play','playlist','next','previous','wait'].includes(op))return 7500
     if(['library','lists'].includes(op))return 6000
     return 2400
 }
@@ -70,13 +70,31 @@ function createBridge(transport=music,now=Date.now,native){
         return task
     }
     const queue=createQueue(()=>current&&!closed&&!retryAt?{pid:current.pid,follow:true}:null,
-        (pid,deadlineMs)=>run({op:'next',pid,deadlineMs}),native)
+        (pid,deadlineMs,wait)=>run(wait?{op:'wait',pid}:{op:'next',pid,deadlineMs}),native)
     async function library(){
         if(!lib||now()-libraryAt>60000){
             lib=(await run({op:'library'})).filter(s=>validId(s.pid))
             libraryAt=now()
         }
         return lib
+    }
+    // Up Next only shows text. Find the library track behind each row, so a row
+    // and the song it becomes are the same song to Folia.
+    async function identify(items){
+        const rows=(Array.isArray(items)?items:[]).slice(0,300)
+        const label=(title,by)=>title+'\n'+by
+        const index=tracks=>{
+            const found=new Map()
+            for(const t of tracks){
+                const id=label(t.title,[t.artist,t.album].filter(Boolean).join(' — '))
+                if(!found.has(id))found.set(id,t)
+            }
+            return found
+        }
+        const lookup=found=>rows.map(x=>found.get(label(x?.title,x?.by))||null)
+        const cached=lib&&lookup(index(lib))
+        // Reading the whole library takes a moment. Songs missing from it are rare.
+        return cached&&(cached.every(Boolean)||now()-libraryAt<60000)?cached:lookup(index(await library()))
     }
     async function request(a){
         if(closed||!a||typeof a.op!=='string')throw Error('请求不可用')
@@ -95,6 +113,7 @@ function createBridge(transport=music,now=Date.now,native){
                 return {items:all.slice(start,end),total:all.length,hasMore:end<all.length,nextOffset:end}
             })
         }
+        if(op==='rows')return schedule(()=>identify(a.items))
         if(!validId(pid))throw Error('无效曲目或列表')
         if(op==='track')return schedule(async()=>current?.pid===pid?current:(await library()).find(t=>t.pid===pid)||null)
         if(op==='art')return current?.pid===pid?require('./artwork.cjs')(pid):null
