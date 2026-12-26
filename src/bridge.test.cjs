@@ -57,3 +57,16 @@ test('translated titles require two consistent first results and a close duratio
     assert.equal(localizedMacSong(one,[a],[{...a,id:'b'}]),null)
     assert.equal(localizedMacSong(one,[a,a],[a]),null)
 })
+test('queue rows find their library track, and unknown ones do not reread the library every time',async()=>{
+    let n=0,now=1
+    const b=createBridge(async()=>{n++;return [one,two,{...one,pid:'CCCCCCCCCCCCCCCC'}]},()=>now)
+    const by='歌手 — 音乐',items=[{title:'示例二',by},{title:'示例',by},{title:'示例',by:'别人 — 音乐'}]
+    const ids=async()=>(await b.request({op:'rows',items})).map(t=>t?.pid||null)
+    assert.deepEqual(await ids(),[two.pid,one.pid,null])
+    assert.deepEqual(await ids(),[two.pid,one.pid,null])
+    assert.equal(n,1)
+    now+=61000
+    await ids()
+    assert.equal(n,2)
+    assert.deepEqual(await b.request({op:'rows'}),[])
+})

@@ -255,12 +255,43 @@ static void comeBack(void){
    if(NSApp.active&&window.visible)[window orderFrontRegardless];
  });
 }
+// Play a row in place: select it in Up Next and send Music one Return key, as
+// if it had been double-clicked. Opens no menu and never raises the window.
+// The key goes to whatever has focus in Music, so only send it once Music
+// itself reports the table as focused with this row as its whole selection.
+static NSDictionary *jump(id app,id table,id row,NSDictionary *request){
+ prepare(table,0.4);
+ AXUIElementSetAttributeValue(AX(table),kAXFocusedAttribute,kCFBooleanTrue);
+ prepare(table,0.4);
+ AXUIElementSetAttributeValue(AX(table),kAXSelectedRowsAttribute,(__bridge CFArrayRef)@[row]);
+ BOOL ready=NO;
+ for(int k=0;k<8&&!ready;k++){
+   if(k)usleep(40000);
+   NSArray *chosen=attr(table,@"AXSelectedRows");
+   ready=chosen.count==1&&[chosen.firstObject isEqual:row]&&[attr(app,@"AXFocusedUIElement") isEqual:table];
+ }
+ if(!ready)return ERR(@"unfocused");
+ if(!matches(parts(row),request))return ERR(@"changed");
+ pid_t pid=0;
+ if(AXUIElementGetPid(AX(app),&pid)!=kAXErrorSuccess)return ERR(@"unfocused");
+ CGEventRef down=CGEventCreateKeyboardEvent(NULL,36,true),up=CGEventCreateKeyboardEvent(NULL,36,false);
+ BOOL sent=pid&&down&&up;
+ if(sent){
+   // Ignore modifiers the user happens to be holding.
+   CGEventSetFlags(down,0);CGEventSetFlags(up,0);
+   CGEventPostToPid(pid,down);CGEventPostToPid(pid,up);
+ }
+ if(down)CFRelease(down);
+ if(up)CFRelease(up);
+ return sent?@{@"ok":@YES}:ERR(@"unfocused");
+}
 static NSDictionary *change(id app,id table,NSArray *rows,NSDictionary *request){
  NSInteger index=[request[@"index"] integerValue];
  if(index<0||index>=rows.count)return ERR(@"changed");
  id row=rows[index];
  NSArray *v=parts(row);
  if(!matches(v,request))return ERR(@"changed");
+ if([request[@"op"] isEqual:@"jump"])return jump(app,table,row,request);
  if([request[@"op"] isEqual:@"dedupe"]){
    NSInteger head=[request[@"head"] integerValue];
    if(head<0||head>=index)return ERR(@"changed");
@@ -414,7 +445,7 @@ static NSDictionary *readApp(id app,NSDictionary *request){
    if([rows isEqualToArray:attr(table,@"AXRows")])return @{@"unchanged":@YES};
    return ERR(@"changed");
  }
- if([@[@"top",@"dedupe",@"check"] containsObject:request[@"op"]]){
+ if([@[@"top",@"jump",@"dedupe",@"check"] containsObject:request[@"op"]]){
    if(rows.count!=[request[@"count"] integerValue])return ERR(@"changed");
    if([request[@"op"] isEqual:@"check"]){
     NSInteger i=[request[@"index"] integerValue];

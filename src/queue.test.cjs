@@ -12,6 +12,8 @@ function queueFixture(titles=['One','Two','Three'],intercept=()=>{}){
         events.push(req.op)
         const injected=intercept(req,titles)
         if(injected)return JSON.stringify(injected)
+        // By default the list cannot take focus, which exercises the menu route.
+        if(req.op==='jump'){events.pop();return '{"error":"unfocused"}'}
         if(req.op==='read'||req.op==='open')return JSON.stringify({
             count:titles.length+202,boundary:201,source:'Music',
             items:titles.map((title,i)=>({title,by:'artist',index:i+202}))
@@ -154,4 +156,25 @@ test('a lost passive queue read can be retried and its late result cannot replac
     await new Promise(resolve=>setImmediate(resolve))
     const top=await q({pid:one.pid,op:'top',version:result.version,offset:0})
     assert.equal(top.items[0].title,'fresh')
+})
+test('a queue row is played in place without the menu, and the key is never sent twice',async()=>{
+    const run=async(jump,outcome)=>{
+        const events=[]
+        const queue=createQueue(()=>({pid:one.pid,follow:true}),async(pid,deadline,wait)=>{
+            events.push(wait?'wait':'next')
+            if(outcome instanceof Error)throw outcome
+            return outcome
+        },async json=>{
+            const {op}=JSON.parse(json)
+            events.push(op)
+            return JSON.stringify(op==='jump'?jump:{count:3,boundary:0,source:'',items:['A','B'].map((title,i)=>({title,by:'x',index:i+1}))})
+        })
+        const {version}=await queue({op:'read',pid:one.pid})
+        return {result:await queue({op:'play',pid:one.pid,version,offset:1}),events:events.slice(1)}
+    }
+    assert.deepEqual(await run({ok:true},two),{result:{switching:true},events:['jump','wait']})
+    // Music may block while it loads a cloud track.
+    assert.deepEqual(await run({ok:true},Error('timeout')),{result:{switching:true},events:['jump','wait']})
+    assert.deepEqual(await run({ok:true},one),{result:{error:'notSwitched'},events:['jump','wait']})
+    assert.deepEqual(await run({error:'changed'},two),{result:{error:'changed'},events:['jump']})
 })

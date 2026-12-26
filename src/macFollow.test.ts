@@ -138,3 +138,96 @@ it('keeps its pages apart from the source page and its transport usable during a
     finishRead({items:[],source:'',version:'1'})
  }finally{disposers.reverse().forEach(fn=>fn())}
 })
+
+import {usePlaybackStore} from '@/stores/usePlaybackStore'
+import {buildFoliumQueueSnapshot} from '@/mods/runtime/hostQueue'
+import {replaceFoliumQueue} from '@/mods/runtime/queue/hostQueueReplace'
+it('mirrors Up Next into the host queue and hands plays from it back to Music',async()=>{
+ const {default:activate}=await import(/* @vite-ignore */ 'data:text/javascript;base64,'+fs.readFileSync(dir+'/client.mjs').toString('base64'))
+ const disposers:any[]=[],registries:any={},handlers:any={},calls:any[]=[]
+ const tracks=Array.from({length:60},(_,i)=>({...s,pid:(i+16).toString(16).padStart(16,'0'),title:'T'+i}))
+ let playing:any=s,provider:any,stored:any={queue:true,mirror:true},rest=tracks.map(t=>({title:t.title,by:'Artist — Demo'}))
+ rest.splice(2,0,{title:'Unknown',by:'Someone — Else'})
+ const f={storage:{get:async(k:string)=>stored[k],set:async(k:string,v:any)=>{stored[k]=v}},onDispose:(fn:any)=>disposers.push(fn),
+    rpc:{call:async(_:string,a:any)=>{
+       if(a.op==='status')return playing
+       if(a.op==='art')return null
+       if(a.op==='rows')return a.items.map((x:any)=>tracks.find(t=>t.title===x.title)||null)
+       if(a.op==='queue'){
+          if(a.action==='top'){calls.push(['top',rest[a.offset].title]);rest=[rest[a.offset],...rest.filter((_:any,i:number)=>i!==a.offset)]}
+          if(a.action!=='play')return {items:rest,source:'List',previous:'Before',version:'v'+rest.length+rest[0].title}
+          calls.push(['play',rest[a.offset].title])
+          playing=tracks.find(t=>t.title===rest[a.offset].title);rest=rest.slice(a.offset+1)
+          return {switching:true}
+       }
+       calls.push([a.op]);return playing
+    }},
+    events:{on:(name:string,fn:any)=>{handlers[name]=fn}},
+    registries:{homeTabs:{register:(d:any)=>registries.home=d},playerPanelTabs:{register:(d:any)=>registries.panel=d}},
+    sources:{register:(d:any)=>{
+      const parts=readFoliumSourceParts(modId,d.capabilities,m=>{throw Error(m)})
+      provider=buildFoliumSourceProvider({modId,hostId,text:createFoliumSourceTextBook(modId,hostId),tells:new Set()},d,parts)
+      return {id:hostId}
+    }},
+    omni:{searchSongs:async(q:string,{limit,cursor}:any)=>{
+        const offset=Number(cursor||0),page=await provider.search.searchSongs(q,limit,offset)
+        return {items:page.items.map(toFoliumSong),nextCursor:page.hasMore?String(offset+limit):null}
+    }},
+    playback:{
+        getQueue:({offset,limit}:any)=>buildFoliumQueueSnapshot(usePlaybackStore.getState(),offset,limit),
+        replaceQueue:async(songs:any[],{expectedVersion}:any)=>replaceFoliumQueue(modId,songs.map(x=>x.ref),expectedVersion),
+        playSong:async(song:any)=>{
+            const actual=resolveFoliumSongRef(song.ref)!
+            await provider.externalPlayback.play(actual,0)
+            usePlaybackStore.setState({currentSong:actual} as any)
+            return true
+        }},
+    ui:{toast:(m:string)=>{throw Error(m)}}}
+ const hostQueue=()=>usePlaybackStore.getState().playQueue.map((x:any)=>x.name)
+ const press=(index:number)=>{
+    let cancelled=false
+    handlers['playback.beforePlay']({song:toFoliumSong(usePlaybackStore.getState().playQueue[index]),cancel:()=>{cancelled=true}})
+    return cancelled
+ }
+ try{
+    activate(f)
+    const div=document.createElement('div')
+    registries.home.mount(div)
+    ;[...div.querySelectorAll('button')].find(b=>b.textContent==='开始跟随')!.click()
+    await new Promise(r=>setTimeout(r,250))
+    expect(hostQueue()).toEqual(['Before','Test','T0','T1','Unknown',...tracks.slice(2).map(t=>t.title)])
+    expect(buildFoliumQueueSnapshot(usePlaybackStore.getState(),0,5).currentIndex).toBe(1)
+    // Folia's previous button and the current row never restart anything.
+    expect(press(0)).toBe(true)
+    expect(press(1)).toBe(true)
+    await new Promise(r=>setTimeout(r,60))
+    expect(calls).toEqual([['previous']])
+    expect(press(2)).toBe(true)
+    await new Promise(r=>setTimeout(r,60))
+    expect(calls.at(-1)).toEqual(['next'])
+    // Any row is played by Music, then followed, and the queue moves along.
+    expect(press(12)).toBe(true)
+    await new Promise(r=>setTimeout(r,1500))
+    expect(calls.at(-1)).toEqual(['play','T9'])
+    expect(hostQueue().slice(0,4)).toEqual(['Before','T9','T10','T11'])
+    // A second pick right after a change waits for the new order, then finds its song.
+    press(10);await new Promise(r=>setTimeout(r,30));press(20)
+    await new Promise(r=>setTimeout(r,1800))
+    expect(calls.slice(-2)).toEqual([['play','T18'],['play','T28']])
+    // Folia's "play next" becomes Music's, any other edit gives way to Music.
+    const edit=(change:(q:any[])=>any[])=>usePlaybackStore.setState({playQueue:change([...usePlaybackStore.getState().playQueue])} as any)
+    edit(q=>{const [x]=q.splice(9,1);q.splice(2,0,x);return q})
+    await new Promise(r=>setTimeout(r,2000))
+    expect(calls.at(-1)).toEqual(['top','T36'])
+    expect(hostQueue().slice(0,5)).toEqual(['Before','T28','T36','T29','T30'])
+    const count=calls.length
+    edit(q=>q.filter((_,i)=>i!==4))
+    await new Promise(r=>setTimeout(r,2000))
+    expect(calls.length).toBe(count)
+    expect(hostQueue().slice(0,5)).toEqual(['Before','T28','T36','T29','T30'])
+    // Songs of other sources are left alone.
+    let touched=false
+    handlers['playback.beforePlay']({song:{id:'1',source:'local'},cancel:()=>{touched=true}})
+    expect(touched).toBe(false)
+ }finally{disposers.reverse().forEach(fn=>fn())}
+},20000)

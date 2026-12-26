@@ -8,7 +8,8 @@ static id exposed,focused,app,ready;
 static AXError itemStatus,buttonStatus;
 static BOOL stall;
 static int slowReads,scrolls;
-static BOOL laidOut;
+static BOOL laidOut,takesFocus;
+static int keys;
 static id floating,scrolled;
 static AXError limitAX(AXUIElementRef e,float seconds){
  assert(seconds>0&&seconds<=0.401);
@@ -51,6 +52,8 @@ static AXError listActions(AXUIElementRef e,CFArrayRef *out){
 static AXError setValue(AXUIElementRef e,CFStringRef name,CFTypeRef value){
  id object=verify(e);
  if(CFEqual(name,CFSTR("AXScrollToVisible"))){scrolls++;if(laidOut)[object[@"button"] setObject:object[@"visible"] forKey:@"AXFrame"];}
+ else if(CFEqual(name,kAXSelectedRowsAttribute))[object setObject:(__bridge id)value forKey:@"AXSelectedRows"];
+ else if(CFEqual(name,kAXFocusedAttribute)){if(takesFocus)focused=object;}
  else scrolled=(__bridge id)value;
  return kAXErrorSuccess;
 }
@@ -64,7 +67,11 @@ static AXError hitTest(AXUIElementRef e,float x,float y,AXUIElementRef *out){
  if(!floating)return kAXErrorNoValue;
  *out=(__bridge_retained AXUIElementRef)floating;return kAXErrorSuccess;
 }
+static void post(pid_t pid,CGEventRef e){
+ assert(CGEventGetIntegerValueField(e,kCGKeyboardEventKeycode)==36&&!CGEventGetFlags(e));keys++;
+}
 #define QUEUE_FIXTURE 1
+#define CGEventPostToPid post
 #define AXUIElementSetAttributeValue setValue
 #define AXUIElementGetPid owner
 #define CGWindowListCopyWindowInfo windows
@@ -97,7 +104,7 @@ static NSDictionary *hiddenRow(NSMutableDictionary *btn){
  return @{@"AXChildren":@[cell],@"AXFrame":box(40,48)};
 }
 static void resetFixture(void){
- scrolls=0;laidOut=YES;floating=scrolled=nil;
+ scrolls=keys=0;laidOut=takesFocus=YES;floating=scrolled=nil;
  actions=cancels=attempts=reads=slowReads=0;
  stall=NO;buttonStatus=itemStatus=kAXErrorSuccess;exposed=focused=nil;
  stopAt=uptime()+4;
@@ -184,6 +191,19 @@ int main(void){
    resetFixture();
    scrollBack(@{@"AXValue":@0.7},@0.5);
    assert([scrolled isEqual:@0.5]);
+   // Direct play sends one Return, only to the focused table with this row alone.
+   NSMutableDictionary *(^queueTable)(void)=^{return [@{@"AXRole":@"AXTable"} mutableCopy];};
+   NSDictionary *direct=@{@"op":@"jump",@"index":@0,@"title":@"Song",@"by":@"By"};
+   resetFixture();
+   assert([change(app,queueTable(),@[row(@"actionButton")],direct)[@"ok"] boolValue]);
+   assert(keys==2&&!actions&&!scrolls);
+   resetFixture();
+   takesFocus=NO;focused=menu(@[@"dialog"]);
+   assert([change(app,queueTable(),@[row(@"actionButton")],direct)[@"error"] isEqual:@"unfocused"]);
+   assert(!keys&&!actions);
+   resetFixture();
+   assert([change(app,queueTable(),@[row(@"actionButton")],@{@"op":@"jump",@"index":@0,@"title":@"Other",@"by":@"By"})[@"error"] isEqual:@"changed"]);
+   assert(!keys&&!focused);
    // A menu reachable only on screen is closed, and never selected from.
    resetFixture();
    btn=button();
@@ -204,7 +224,7 @@ int main(void){
    stopAt=uptime()-1;
    @try{perform(btn,kAXPressAction);}@catch(NSException *e){expiredCalls++;}
    assert(expiredCalls==1&&!actions);
-   puts("PASS: native switch, headers, row guards, menus, single-dispatch, deadlines and stalled AX");
+   puts("PASS: native switch, headers, row guards, direct play, menus, single-dispatch, deadlines and stalled AX");
  }
  return 0;
 }
