@@ -43,7 +43,9 @@ it('loads module with original Folium source adapter, converts song, search, ext
     expect(song.album.coverUrl).toMatch(/^data:image/)
     await provider.externalPlayback.play(song,0)
     expect(writes).toEqual(['play'])
-    expect((await provider.externalPlayback.getStatus(song)).positionMs).toBe(10000)
+    const {positionMs}=await provider.externalPlayback.getStatus(song)
+    expect(positionMs).toBeGreaterThanOrEqual(10000)
+    expect(positionMs).toBeLessThan(10200)
     const result=await provider.lyrics.getLyrics(song)
     expect(result.lyrics?.lines[0].fullText).toBe('Test')
     expect(result.lyrics?.isWordByWord).toBe(true)
@@ -92,6 +94,7 @@ it('adopts and advances via scoped host refs without restarting Music, then rele
     expect(div.textContent).toContain(track.title)
     const last=await provider.playback.getSongDetail(adopted[0])
     track={...track,title:'New',pid:'FEDCBA9876543210'}
+    await new Promise(r=>setTimeout(r,950))
     await provider.externalPlayback.getStatus(last)
     await new Promise(r=>setTimeout(r,80))
     expect(adopted).toEqual(['follow-'+s.pid,'follow-'+track.pid])
@@ -231,3 +234,77 @@ it('mirrors Up Next into the host queue and hands plays from it back to Music',a
     expect(touched).toBe(false)
  }finally{disposers.reverse().forEach(fn=>fn())}
 },20000)
+
+import {createExternalClock} from '@/services/onlineMusic/externalClock'
+it('keeps the host clock, and so the lyrics, running evenly between slow readings of Music',async()=>{
+ const {default:activate}=await import(/* @vite-ignore */ 'data:text/javascript;base64,'+fs.readFileSync(dir+'/client.mjs').toString('base64'))
+ const {createBridge}=requireLocal(dir+'/index.cjs')
+ const disposers:any[]=[],registries:any={},wait=(ms:number)=>new Promise(r=>setTimeout(r,ms))
+ // Music plays in real time. It pauses and stalls when told to.
+ let base=30000,since=Date.now(),running=true,state='playing',reads=0,def:any
+ const real=()=>base+(running?Date.now()-since:0)
+ const change=(next:any)=>{base=next.at??real();since=Date.now();running=next.running;state=next.state}
+ const bridge=createBridge(async()=>{
+    reads++
+    await wait(90+reads%4*30)
+    const row={...s,state,positionMs:Math.round(real()),at:Date.now()}
+    await wait(25)
+    return row
+ })
+ const f={storage:{get:async()=>false},onDispose:(fn:any)=>disposers.push(fn),
+    rpc:{call:async(_:string,a:any)=>a.op==='art'?null:bridge.request(a)},events:{on:()=>{}},
+    registries:{homeTabs:{register:(d:any)=>registries.home=d},playerPanelTabs:{register:()=>{}}},
+    sources:{register:(d:any)=>{def=d;return {id:hostId}}},
+    omni:{searchSongs:async()=>({items:[{id:'follow-'+s.pid,source:hostId,ref:'ref'}]})},
+    playback:{playSong:async(song:any)=>{await def.capabilities['playback.external@1'].play(song,0);return true}},
+    ui:{toast:(m:string)=>{throw Error(m)}}}
+ let polling=true
+ try{
+    activate(f)
+    const div=document.createElement('div')
+    registries.home.mount(div)
+    div.querySelector('button')!.click()
+    await wait(600)
+    // As the host does it: ask twice a second and run on in between.
+    const player=def.capabilities['playback.external@1'],song={id:'follow-'+s.pid,durationMs:s.durationMs}
+    const clock=createExternalClock()
+    const poll=(async()=>{while(polling){
+        const asked=performance.now(),status=await player.getStatus(song),now=performance.now()
+        expect(status.mediaId).toBe(song.id)
+        const paused=!status.isPlaying,age=paused?0:(now-(asked+now)/2)/1000,samplePositionSec=status.positionMs/1000
+        clock.sync({positionSec:samplePositionSec+age,samplePositionSec,paused,nowMs:now,holdBackward:true})
+        await wait(500)
+    }})()
+    const watch=async(ms:number)=>{
+        let last=[performance.now(),clock.read()],held=0,longest=0,jump=0,off=0
+        for(const end=last[0]+ms;performance.now()<end;){
+            await wait(8)
+            const now=[performance.now(),clock.read()],time=now[0]-last[0],moved=(now[1]-last[1])*1000
+            held=moved<time*.3?held+time:0
+            longest=Math.max(longest,held);jump=Math.max(jump,moved-time);off=Math.max(off,Math.abs(now[1]*1000-real()))
+            last=now
+        }
+        return {longest,jump,off}
+    }
+    await wait(700)
+    const before=reads,even=await watch(6000)
+    expect(even.longest).toBeLessThan(60)
+    expect(even.jump).toBeLessThan(60)
+    expect(even.off).toBeLessThan(80)
+    expect(reads-before).toBeLessThan(8)
+    // Jumps made in Music are followed at once, forwards and back.
+    change({at:80000,running:true,state:'playing'});await wait(1700)
+    expect((await watch(300)).off).toBeLessThan(80)
+    change({at:20000,running:true,state:'playing'});await wait(1700)
+    expect((await watch(300)).off).toBeLessThan(80)
+    // Waiting for the network: the position must not run away.
+    change({running:false,state:'playing'});await wait(3500)
+    expect(clock.read()*1000-real()).toBeLessThan(2500)
+    change({running:true,state:'playing'});await wait(4500)
+    expect((await watch(1500)).off).toBeLessThan(80)
+    change({running:false,state:'paused'});await wait(1700)
+    expect(await player.getStatus(song)).toMatchObject({isPlaying:false,positionMs:Math.round(real())})
+    polling=false
+    await poll
+ }finally{polling=false;bridge.close();disposers.reverse().forEach(fn=>fn())}
+},30000)
